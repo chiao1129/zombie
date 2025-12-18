@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8" />
+    <title>殭屍先生：師徒的逃脫 2.0（完整規則版）</title>
+    <style>
+        body { font-family: monospace; display:flex; gap:20px; }
+        #board { line-height:1.4; }
+        table { border-collapse: collapse; }
+        td { width:32px; height:32px; border:1px solid #555; text-align:center; vertical-align:middle; }
+        .wall { background:#333; color:white; }
+        .controls button { margin:2px; }
+        #log { height:200px; overflow:auto; border:1px solid #aaa; padding:5px; }
+    </style>
+</head>
+<body>
+
+<div>
+    <h2>棋盤</h2>
+    <div id="board"></div>
+    <h3>行動控制</h3>
+    <div class="controls">
+        <button onclick="move('up')">↑</button><br/>
+        <button onclick="move('left')">←</button>
+        <button onclick="move('right')">→</button><br/>
+        <button onclick="move('down')">↓</button><br/><br/>
+        <button onclick="drawCard()">抽牌</button>
+        <button onclick="stopDraw()">停止</button>
+        <button id="usePouchBtn" onclick="usePouch()" disabled>使用錦囊</button>
+        <button id="skipPouchBtn" onclick="skipPouch()" disabled>不使用錦囊</button>
+    </div>
+</div>
+
+<div>
+    <h2>玩家狀態</h2>
+    <div id="status"></div>
+    <h3>事件紀錄</h3>
+    <div id="log"></div>
+</div>
+
+<script>
+    const SIZE = 10;
+    let turn = 0;
+    let drawCount = 0;
+    let allowMove = false;
+    let pendingPouch = null;
+    let waitingForPouchDecision = false;
+    let hiddenArtifacts = []; // {artifact, remainingTurns}
+
+    const altar = {x:Math.floor(SIZE/2), y:Math.floor(SIZE/2)};
+    const artifacts = [
+        {name:'桃木劍', x:0, y:0},
+        {name:'糯米', x:0, y:0},
+        {name:'符咒', x:0, y:0}
+    ];
+
+
+    const players = Array.from({length:4}, (_,i)=>{
+        let x,y;
+        do { x=Math.floor(Math.random()*SIZE); y=Math.floor(Math.random()*SIZE); }
+        while ((x===altar.x && y===altar.y) || artifacts.some(a=>a.x===x&&a.y===y));
+        return { name:`P${i+1}`, x, y, alive:true, pouch:true, artifacts: [] };
+    });
+
+
+    // 隨機生成法器位置，不與玩家或祭壇重疊
+    artifacts.forEach(a=>{
+        let x,y;
+        do { x=Math.floor(Math.random()*SIZE); y=Math.floor(Math.random()*SIZE); }
+        while ((x===altar.x && y===altar.y) || players.some(p=>p.x===x&&p.y===y) || artifacts.some(b=>b!==a && b.x===x&&b.y===y));
+        a.x=x; a.y=y;
+    });
+
+    // 隨機生成4-6個棺材，不與玩家、法器、祭壇重疊
+    let coffins = [];
+    const coffinCount = Math.floor(Math.random()*3)+4;
+    while(coffins.length<coffinCount){
+        let w=Math.random()<0.5?1:2;
+        let h=Math.random()<0.5?1:2;
+        let x=Math.floor(Math.random()*(SIZE-w));
+        let y=Math.floor(Math.random()*(SIZE-h));
+        let overlap=false;
+        for(let i=0;i<w;i++) for(let j=0;j<h;j++){
+            const cx=x+i, cy=y+j;
+            if(cx===altar.x && cy===altar.y) overlap=true;
+            if(players.some(p=>p.x===cx&&p.y===cy)) overlap=true;
+            if(artifacts.some(a=>!a.taken && a.x===cx&&a.y===cy)) overlap=true;
+            if(coffins.some(c=>c.x===cx&&c.y===cy)) overlap=true;
+        }
+        if(!overlap){
+            for(let i=0;i<w;i++) for(let j=0;j<h;j++) coffins.push({x:x+i,y:y+j});
+        }
+    }
+
+    const zombie = { x:9, y:9, stun:0 };
+    const robber = { x:-1, y:-1, active:false };
+
+    let deck = [...Array(15).fill('safe'), ...Array(6).fill('noise'), ...Array(4).fill('event')].sort(()=>Math.random()-0.5);
+
+    function log(msg){ const l=document.getElementById('log'); l.innerHTML+=msg+'<br>'; l.scrollTop=l.scrollHeight; }
+    function cellBlocked(x,y){ return coffins.some(c=>c.x===x&&c.y===y); }
+
+    function render(){
+        let html='<table>';
+        for(let y=0;y<SIZE;y++){
+            html+='<tr>';
+            for(let x=0;x<SIZE;x++){
+                let labels=[];
+                // 殭屍
+                if(zombie.x===x && zombie.y===y) labels.push('Z');
+                // 盜墓賊
+                if(robber.active && robber.x===x && robber.y===y) labels.push('R');
+
+                // 玩家名字 + 持有法器（只顯示首字母）
+                players.forEach(p=>{
+                    if(p.alive && p.x===x && p.y===y){
+                        let art = p.artifacts.map(a=>a[0]).join(''); // 只顯示首字母
+                        labels.push(p.name + (art ? '('+art+')' : ''));
+                    }
+                });
+
+                // 法器格，如果沒被任何玩家拿走
+                artifacts.forEach(a=>{
+                    const takenBy = players.find(p=>p.artifacts.includes(a.name));
+                    if(a.x===x && a.y===y && !takenBy){
+                        labels.push(a.name[0]); // 用首字母顯示
+                    }
+                });
+
+                // 祭壇
+                if(x===altar.x && y===altar.y) labels.push('祭');
+
+                // 棺材格
+                const isWall = coffins.some(c=>c.x===x&&c.y===y);
+                html += isWall ? '<td class="wall">■</td>' : `<td>${labels.join('/')}</td>`;
+            }
+            html+='</tr>';
+        }
+        html+='</table>';
+        document.getElementById('board').innerHTML = html;
+
+        // 玩家狀態欄顯示完整法器名稱
+        let s='';
+        players.forEach(p=>{
+            s+=`${p.name} | ${p.alive?'存活':'鬼魂'} | 錦囊:${p.pouch?'有':'無'} | 持有法器: ${p.artifacts.join(',') || '無'}<br>`;
+        });
+        document.getElementById('status').innerHTML = s;
+    }
+
+
+
+
+    function zombieCatch(p){
+        if(!p.alive) return;
+
+        pendingPouch = p;
+        waitingForPouchDecision = true;
+        allowMove = false;
+
+        document.getElementById('skipPouchBtn').disabled = false;
+
+        if(p.pouch){
+            document.getElementById('usePouchBtn').disabled = false;
+            log(`⚠️ ${p.name} 被殭屍抓到！請選擇：使用錦囊或犧牲自己`);
+        } else {
+            document.getElementById('usePouchBtn').disabled = true;
+            log(`⚠️ ${p.name} 被殭屍抓到！沒有錦囊，只能犧牲`);
+        }
+
+        render();
+    }
+
+    function cleanupAfterPouchDecision(){
+        pendingPouch = null;
+        waitingForPouchDecision = false;
+
+        document.getElementById('usePouchBtn').disabled = true;
+        document.getElementById('skipPouchBtn').disabled = true;
+
+        render();
+        endTurn(); // ✅ 現在才安全換下一個玩家
+    }
+
+    function dropArtifacts(p) {
+        if(p.artifacts.length === 0) return;
+        p.artifacts.forEach(name => {
+            const art = artifacts.find(a => a.name === name);
+            if(!art) return;
+            let x, y;
+            do {
+                x = Math.floor(Math.random() * SIZE);
+                y = Math.floor(Math.random() * SIZE);
+            } while (
+                cellBlocked(x, y) ||
+                (x === altar.x && y === altar.y) ||
+                players.some(pl => pl.x === x && pl.y === y) ||
+                (robber.active && robber.x === x && robber.y === y)
+                );
+            art.x = x;
+            art.y = y;
+            log(`💥 ${p.name} 的 ${art.name} 掉落到棋盤 (${x},${y})`);
+        });
+        p.artifacts = [];
+    }
+
+    // 修改 sacrifice() 讓法器掉落
+    function sacrifice(p){
+        dropArtifacts(p); // 先掉落法器
+        p.alive = false;
+        zombie.stun = 2;
+
+        log(`💀 ${p.name} 選擇犧牲自己，殭屍定身 2 回合`);
+
+        endTurn();
+    }
+
+    // 修改 skipPouch() 讓法器掉落
+    function skipPouch(){
+        if(!pendingPouch) return;
+
+        const p = pendingPouch;
+        dropArtifacts(p); // 先掉落法器
+        p.alive = false;
+        zombie.stun = 2;
+
+        log(`💀 ${p.name} 犧牲自己，殭屍定身 2 回合`);
+
+        cleanupAfterPouchDecision(); // ✅ 犧牲後立即結束回合
+    }
+
+
+
+    function move(dir){
+        if(!allowMove || waitingForPouchDecision) return;  // 等待決策時不能動
+
+        const p = players[turn];
+        let nx = p.x, ny = p.y;
+
+        if(dir==='up') ny--;
+        else if(dir==='down') ny++;
+        else if(dir==='left') nx--;
+        else if(dir==='right') nx++;
+
+        if(nx<0 || ny<0 || nx>=SIZE || ny>=SIZE || cellBlocked(nx,ny)) return;
+
+        p.x = nx; p.y = ny;
+
+        // 拾取法器
+        artifacts.forEach(a=>{
+            const takenBy = players.find(pl=>pl.artifacts.includes(a.name));
+            if(a.x===p.x && a.y===p.y && !takenBy){
+                p.artifacts.push(a.name);
+                log(`${p.name} 拿到 ${a.name}`);
+            }
+        });
+
+        // 殭屍碰撞判定
+        players.forEach(pl=>{
+            if(pl.alive && pl.x===zombie.x && pl.y===zombie.y){
+                zombieCatch(pl);
+            }
+        });
+
+        // ✅ 玩家踩到盜墓賊判定
+        checkRobberCollision(p);
+
+        // 勝利判定
+        checkVictory();
+
+        // **立即刷新棋盤**
+        render();
+    }
+
+
+
+    // 玩家踩到盜墓賊
+    function checkRobberCollision(p) {
+        if (robber.active && p.x === robber.x && p.y === robber.y) {
+            log(`🛡️ ${p.name} 驅逐了盜墓賊！`);
+            robber.active = false;
+            robber.x = -1;
+            robber.y = -1;
+            const insertIdx = Math.floor(Math.random() * (deck.length + 1));
+            deck.splice(insertIdx, 0, 'event'); // 隨機加入 event 卡
+            render();
+        }
+    }
+
+
+
+
+    // 改寫抽牌函數，當盜墓賊在場上，不再抽到 event
+    function drawCard() {
+        if (!players[turn].alive) return nextTurn();
+
+        // 先過濾牌堆
+        let drawDeck = deck.slice();
+        if (robber.active) {
+            drawDeck = drawDeck.filter(c => c !== 'event');
+        }
+        if (drawDeck.length === 0) { // 牌抽完重新洗
+            deck = [...Array(15).fill('safe'), ...Array(6).fill('noise')];
+            if (!robber.active) deck.push(...Array(4).fill('event'));
+            shuffleDeck();
+            drawDeck = deck.slice();
+        }
+
+        // 抽牌
+        const idx = Math.floor(Math.random() * drawDeck.length);
+        const card = drawDeck[idx];
+        // 從牌堆移除這張卡
+        const removeIdx = deck.indexOf(card);
+        if (removeIdx >= 0) deck.splice(removeIdx,1);
+
+        drawCount++;
+        log(`${players[turn].name} 抽到 ${card}`);
+
+        if (card === 'safe') {
+            allowMove = true;
+            render();
+            log(`<b>${players[turn].name}</b> 是否繼續抽牌？（點擊「抽牌」或「停止」）`);
+            ghostPeek();
+        } else if (card === 'noise') {
+            log('發出聲音！殭屍行動');
+            zombieMove(players[turn]);
+            endTurn();
+        } else if (card === 'event') {
+            robber.active = true;
+            robber.x = 9;
+            robber.y = 0;
+            log('盜墓賊出現！');
+            render();
+        }
+    }
+
+
+
+    function stopDraw(){ endTurn(); }
+    function usePouch(){
+        if(!pendingPouch) return;
+        if(!pendingPouch.pouch) return;
+
+        const p = pendingPouch;
+        p.pouch = false;
+
+        // 隨機彈飛到安全格
+        do {
+            p.x = Math.floor(Math.random()*SIZE);
+            p.y = Math.floor(Math.random()*SIZE);
+        } while(cellBlocked(p.x,p.y));
+
+        log(`✨ ${p.name} 使用錦囊【金蟬脫殼】`);
+
+        cleanupAfterPouchDecision(); // ✅ 使用後立即結束回合
+    }
+
+
+
+    function zombieMove(target){
+        if(zombie.stun > 0){
+            zombie.stun--;
+            log(`殭屍定身中，剩 ${zombie.stun} 回合`);
+            return;
+        }
+
+        // 計算移動步數：若場上有盜墓賊則走兩步，否則走一步
+        const steps = robber.active ? 2 : 1;
+
+        for(let step=0; step<steps; step++){
+            const dx = target.x - zombie.x;
+            const dy = target.y - zombie.y;
+
+            let nx = zombie.x;
+            let ny = zombie.y;
+
+            if(Math.abs(dx) >= Math.abs(dy)){
+                nx += Math.sign(dx);
+            } else {
+                ny += Math.sign(dy);
+            }
+
+            // 邊界和棺材檢查
+            if(nx>=0 && ny>=0 && nx<SIZE && ny<SIZE && !cellBlocked(nx,ny)){
+                zombie.x = nx;
+                zombie.y = ny;
+                log(`🧟‍♂️ 殭屍移動到 (${nx},${ny})`);
+            }
+
+            // 每步都要檢查抓人
+            players.forEach(p=>{
+                if(p.alive && p.x === zombie.x && p.y === zombie.y){
+                    zombieCatch(p);
+                }
+            });
+        }
+
+        render();
+    }
+
+    function spawnRobber() {
+        let x, y;
+        do {
+            x = Math.floor(Math.random() * SIZE);
+            y = Math.floor(Math.random() * SIZE);
+        } while (
+            cellBlocked(x, y) ||        // 棺材
+            (x === altar.x && y === altar.y) || // 祭壇
+            players.some(p => p.x === x && p.y === y) // 玩家
+            );
+        robber.active = true;
+        robber.x = x;
+        robber.y = y;
+        log(`💰 盜墓賊出現於 (${x},${y})`);
+        render();
+    }
+
+    function moveRobber() {
+        if (!robber.active) return;
+
+        const availableArtifacts = artifacts.filter(a =>
+            !players.some(p => p.artifacts.includes(a.name)) &&
+            !hiddenArtifacts.some(h => h.artifact.name === a.name)
+        );
+        if (availableArtifacts.length === 0) return;
+
+        let closest = availableArtifacts[0];
+        let minDist = Math.abs(robber.x - closest.x) + Math.abs(robber.y - closest.y);
+        availableArtifacts.forEach(a => {
+            const dist = Math.abs(robber.x - a.x) + Math.abs(robber.y - a.y);
+            if (dist < minDist) { minDist = dist; closest = a; }
+        });
+
+        for (let step = 0; step < 2; step++) {
+            let dx = closest.x - robber.x;
+            let dy = closest.y - robber.y;
+            let nx = robber.x;
+            let ny = robber.y;
+
+            // 嘗試水平移動
+            if (dx !== 0 && !players.some(p => p.x === robber.x + Math.sign(dx) && p.y === robber.y) && !cellBlocked(robber.x + Math.sign(dx), robber.y)) {
+                nx += Math.sign(dx);
+            }
+            // 如果水平不行，嘗試垂直
+            else if (dy !== 0 && !players.some(p => p.x === robber.x && p.y === robber.y + Math.sign(dy)) && !cellBlocked(robber.x, robber.y + Math.sign(dy))) {
+                ny += Math.sign(dy);
+            }
+            // 如果兩個方向都不行，就不動
+
+            robber.x = nx;
+            robber.y = ny;
+
+            // 暫時偷走法器，只加入一次
+            // 暫時偷走法器，只加入一次
+            const artifactHere = artifacts.find(a => a.x === robber.x && a.y === robber.y &&
+                !players.some(p => p.artifacts.includes(a.name)) &&
+                !hiddenArtifacts.some(h => h.artifact.name === a.name)
+            );
+            if (artifactHere) {
+                hiddenArtifacts.push({artifact: artifactHere, remainingTurns: 2});
+                log(`💰 盜墓賊暫時拿走 ${artifactHere.name} 兩回合`);
+                // 將法器從棋盤上隱藏
+                artifactHere.x = -1;
+                artifactHere.y = -1;
+            }
+        }
+
+        render();
+    }
+
+    // 每回合結束呼叫
+    function updateHiddenArtifacts() {
+        // 扣一次回合數
+        hiddenArtifacts.forEach(h => h.remainingTurns--);
+
+        // 重新生成回合數到 0 的法器
+        const readyToRespawn = hiddenArtifacts.filter(h => h.remainingTurns <= 0);
+        readyToRespawn.forEach(h => {
+            let x, y;
+            do {
+                x = Math.floor(Math.random() * SIZE);
+                y = Math.floor(Math.random() * SIZE);
+            } while (
+                cellBlocked(x, y) ||
+                (x === altar.x && y === altar.y) ||
+                players.some(p => p.x === x && p.y === y) ||
+                (robber.active && robber.x === x && robber.y === y)
+                );
+            h.artifact.x = x;
+            h.artifact.y = y;
+            log(`✨ ${h.artifact.name} 重新出現於 (${x},${y})`);
+        });
+
+        // 移除已重新生成的法器
+        hiddenArtifacts = hiddenArtifacts.filter(h => h.remainingTurns > 0);
+    }
+
+
+    //function ghostPeek(){ players.forEach(p=>{ if(!p.alive){ log(`${p.name} 看到下一張牌是 ${deck[deck.length-1]}`); }}); }
+    // 每回合結束時呼叫
+    function endTurn() {
+        if(waitingForPouchDecision) return;
+
+        moveRobber(); // 盜墓賊移動
+        updateHiddenArtifacts(); // 更新被盜走的法器
+        allowMove = false;
+        drawCount = 0;
+        nextTurn();
+    }
+
+
+    function nextTurn(){ turn=(turn+1)%4; log(`輪到 ${players[turn].name}`); render(); }
+    function checkVictory(){
+        // 找出在祭壇上的存活玩家
+        const atAltar = players.filter(p => p.alive && p.x===altar.x && p.y===altar.y);
+
+        // 把祭壇上所有玩家持有的法器合併
+        const artifactsAtAltar = atAltar.flatMap(p => p.artifacts);
+
+        // 判斷是否包含三件法器
+        const allArtifactsHere = artifacts.every(a => artifactsAtAltar.includes(a.name));
+
+        if(allArtifactsHere){
+            log('🏆 三件法器集中到祭壇，玩家勝利！');
+            allowMove = false;
+        }
+    }
+
+
+
+    render(); log('遊戲開始，P1先行');
+</script>
+</body>
+</html>
